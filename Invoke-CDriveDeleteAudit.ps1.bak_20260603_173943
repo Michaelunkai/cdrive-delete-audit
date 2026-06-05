@@ -1,0 +1,235 @@
+<#
+.SYNOPSIS
+  Fast read-only C: drive delete-candidate audit with per-run delete command generation.
+.DESCRIPTION
+  Uses the Everything index through ES.exe for sub-10-second ranked results when available.
+  Lists the top 100 heaviest files on C: that match the agreed conservative cleanup-candidate rules.
+  Excludes Python, Docker, Program Files, ProgramData Package Cache repair MSIs, personal folders, browser auth/profile DBs, Hermes/Phone Link/app state, and ambiguous app state.
+  Normal mode never deletes. It prints a separate force-delete one-liner for the exact listed CSV.
+#>
+[CmdletBinding()]
+param(
+  [string]$Root = 'C:\',
+  [int]$Top = 100,
+  [string]$OutputRoot = 'C:\Temp\CDriveDeleteAudit',
+  [string]$DeleteManifest = '',
+  [switch]$ForceDeleteListed,
+  [switch]$NoColor,
+  [switch]$OpenReportFolder
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$ScriptPath = $PSCommandPath
+$ProjectRoot = Split-Path -Parent $ScriptPath
+$EsPath = Join-Path $ProjectRoot 'bin\es.exe'
+$EverythingExe = 'F:\backup\windowsapps\installed\Everything\Everything.exe'
+
+function Write-PrettyLine([string]$Text = '', [ConsoleColor]$Color = [ConsoleColor]::Gray) {
+  if ($NoColor) { Write-Host $Text; return }
+  Write-Host $Text -ForegroundColor $Color
+}
+
+function Format-BytesHuman([int64]$Bytes) {
+  if ($Bytes -ge 1TB) { return ('{0:N2} TiB' -f ($Bytes / 1TB)) }
+  if ($Bytes -ge 1GB) { return ('{0:N2} GiB' -f ($Bytes / 1GB)) }
+  if ($Bytes -ge 1MB) { return ('{0:N1} MiB' -f ($Bytes / 1MB)) }
+  if ($Bytes -ge 1KB) { return ('{0:N1} KiB' -f ($Bytes / 1KB)) }
+  return ("$Bytes B")
+}
+
+function ConvertTo-Base64Utf16([string]$Text) {
+  return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Text))
+}
+
+function New-RunContext {
+  $runId = Get-Date -Format 'yyyyMMdd_HHmmss'
+  $directory = Join-Path $OutputRoot $runId
+  New-Item -ItemType Directory -Force -Path $directory | Out-Null
+  return [pscustomobject]@{
+    RunId = $runId
+    Directory = $directory
+    CsvPath = Join-Path $directory 'top-delete-candidates.csv'
+    JsonPath = Join-Path $directory 'top-delete-candidates.json'
+    ReportPath = Join-Path $directory 'top-delete-candidates.txt'
+    DeleteOneLinerPath = Join-Path $directory 'force-delete-listed-files-one-liner.txt'
+  }
+}
+
+function Test-ExcludedTechnologyPath([string]$Path) {
+  return ($Path -match '(?i)(python|pyenv|pip|conda|anaconda|miniconda|venv|site-packages|uv\\python|pseverythingpy|docker|docker desktop|dockerdesktop|moby|containerd)')
+}
+
+function Test-ProtectedAmbiguousPath([string]$Path) {
+  if ($Path -notmatch '^(?i)C:\\') { return $true }
+  if ($Path -match '(?i)\\ProgramData\\Package Cache\\') { return $true }
+  if ($Path -match '(?i)\\ProgramData\\Microsoft\\Windows\\Containers\\') { return $true }
+  if ($Path -match '(?i)\\Program Files( \(x86\))?\\') { return $true }
+  if ($Path -match '(?i)\\Users\\[^\\]+\\(Documents|Desktop|Pictures|Videos|Music|OneDrive|Downloads|CrossDevice)\\') { return $true }
+  if ($Path -match '(?i)\\AppData\\Local\\Packages\\[^\\]+\\(LocalState|LocalCache)\\.*\\(Database|bin|System|Settings|State)\\') { return $true }
+  if ($Path -match '(?i)\\(Hermes|\.hermes|\.codex|Phone Link|Packages\\Microsoft\.YourPhone|Packages\\Microsoft\.YourPhone_|Packages\\OpenAI\.Codex_)') { return $true }
+  if ($Path -match '(?i)\\(Chrome|Edge|Firefox)\\User Data\\.*\\(Cookies|History|Login Data|Preferences|Secure Preferences|Local Storage|IndexedDB|Sessions|Extensions)') { return $true }
+  if (($Path -match '(?i)\\(Google\\Chrome|Microsoft\\Edge|Mozilla\\Firefox|Chrome|Edge|Firefox)\\') -and ($Path -match '(?i)\\User( Data)?\\|\\Profiles?\\') -and ($Path -notmatch '(?i)\\(Cache|Code Cache|GPUCache|GrShaderCache|DawnCache|GPUPersistentCache)\\')) { return $true }
+  return $false
+}
+
+function Get-CleanupReason([string]$Path) {
+  if ($Path -match '(?i)\\Temp\\|\\Windows\\Temp\\|\\SystemTemp\\|\.(tmp|temp)$') { return 'Temporary file / temp folder residue' }
+  if ($Path -match '(?i)\.(etl|evtx)$|\\WDI\\LogFiles\\|\\System32\\LogFiles\\WMI\\|\\winevt\\Logs\\|\\DiagOutputDir\\') { return 'Diagnostic trace or Windows event log' }
+  if ($Path -match '(?i)\.(log|wer)$|\\Windows\\Logs\\|\\CrashDumps\\|\\WER\\') { return 'Log / crash / Windows Error Reporting residue' }
+  if ($Path -match '(?i)\\(Cache|LocalCache|Code Cache|GPUCache|DawnCache|GrShaderCache|ShaderCache|ComputeCache|DXCache|GLCache|INetCache|crx_cache)\\|\.ushaderprecache$') { return 'Rebuildable application/browser/GPU cache' }
+  if ($Path -match '(?i)\\(npm-cache|Yarn\\Cache|pnpm-store|NuGet\\v3-cache)\\') { return 'Package-manager download cache' }
+  if ($Path -match '(?i)\\SoftwareDistribution\\Download\\|\\DeliveryOptimization\\Cache\\') { return 'Windows Update / Delivery Optimization download cache' }
+  if ($Path -match '(?i)\.(old|bak)$') { return 'Old backup/previous-version residue' }
+  if ($Path -match '(?i)\.(dmp|mdmp|hdmp)$') { return 'Memory dump / crash dump' }
+  return $null
+}
+
+function Get-SafetyNote([string]$Path) {
+  if ($Path -match '(?i)\\winevt\\Logs\\.*\.evtx$') { return 'Live event log: generated delete command will attempt removal, but Windows may require wevtutil/close handles.' }
+  if ($Path -match '(?i)\\Windows\\Logs\\CBS\\') { return 'CBS log residue; current logs can be locked.' }
+  if ($Path -match '(?i)\\(Chrome|Edge|Firefox)\\User Data\\.*\\(Cache|Code Cache|GPUCache)\\') { return 'Cache only; cookies/history/passwords/extensions are excluded.' }
+  if ($Path -match '(?i)\\NVIDIA\\|\\AMD\\|\\DXCache\\|\\ComputeCache\\|\.ushaderprecache$') { return 'GPU shader/cache file; safe to rebuild, may be locked while apps run.' }
+  return 'High-confidence disposable/rebuildable file class.'
+}
+
+function Ensure-EverythingClient {
+  if (-not (Test-Path -LiteralPath $EsPath)) { throw "Missing ES CLI: $EsPath" }
+  $hasIpc = $false
+  $probe = & $EsPath -n 1 'C:\' 2>&1
+  if ($LASTEXITCODE -eq 0) { $hasIpc = $true }
+  if (-not $hasIpc -and (Test-Path -LiteralPath $EverythingExe)) {
+    Start-Process -FilePath $EverythingExe -ArgumentList '-startup' -WindowStyle Minimized | Out-Null
+    Start-Sleep -Seconds 2
+  }
+  $probe = & $EsPath -n 1 'C:\' 2>&1
+  if ($LASTEXITCODE -ne 0) { throw "Everything IPC unavailable. Output: $probe" }
+}
+
+function Parse-EsCsvLine([string]$Line) {
+  if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
+  $m = [regex]::Match($Line, '^(\d+),([^,]*),"(.*)"$')
+  if (-not $m.Success) { return $null }
+  return [pscustomobject]@{ Bytes=[int64]$m.Groups[1].Value; LastWriteTime=$m.Groups[2].Value; Path=$m.Groups[3].Value.Replace('""','"') }
+}
+
+function Get-CandidatesFromEverything([int]$Take) {
+  Ensure-EverythingClient
+  $query = 'cache|temp|*.etl|*.evtx|*.log|*.tmp|*.temp|*.old|*.bak|*.dmp|*.mdmp|*.hdmp|*.wer|*.crdownload|*.part|thumbcache|iconcache|*.ushaderprecache'
+  $rawLimit = [Math]::Max(5000, $Take * 80)
+  $rows = New-Object System.Collections.ArrayList
+  $args = @('-p','/a-d','-csv','-no-header','-size','-size-format','1','-dm','-date-format','1','-full-path-and-name','-sort','size','-sort-descending','-n', [string]$rawLimit, $query)
+  & $EsPath @args | ForEach-Object {
+    $parsed = Parse-EsCsvLine ([string]$_)
+    if (-not $parsed) { return }
+    $path = $parsed.Path
+    if (Test-ExcludedTechnologyPath $path) { return }
+    if (Test-ProtectedAmbiguousPath $path) { return }
+    $reason = Get-CleanupReason $path
+    if (-not $reason) { return }
+    [void]$rows.Add([pscustomobject]@{
+      Rank = 0
+      Bytes = $parsed.Bytes
+      Size = Format-BytesHuman $parsed.Bytes
+      LastWriteTime = $parsed.LastWriteTime
+      Reason = $reason
+      SafetyNote = Get-SafetyNote $path
+      Path = $path
+    })
+  }
+  return @($rows | Sort-Object Bytes -Descending | Select-Object -First $Take)
+}
+
+function New-DeleteOneLiner([string]$ManifestPath) {
+  $payload = @"
+`$ErrorActionPreference='Continue'; `$m='$ManifestPath'; if(-not (Test-Path -LiteralPath `$m)){ throw "Manifest not found: `$m" }; `$rows=Import-Csv -LiteralPath `$m; `$ok=0; `$fail=0; foreach(`$r in `$rows){ `$p=`$r.Path; try{ if(Test-Path -LiteralPath `$p){ Remove-Item -LiteralPath `$p -Force -ErrorAction Stop; `$ok++ } } catch { `$fail++; Write-Host ('FAILED: '+`$p+' :: '+`$_.Exception.Message) -ForegroundColor Red } }; Write-Host ('Force-delete finished. Deleted='+`$ok+' Failed='+`$fail+' Manifest='+`$m) -ForegroundColor Green
+"@
+  return 'powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + (ConvertTo-Base64Utf16 $payload)
+}
+
+function Save-Reports($Context, $Candidates, [datetime]$StartedAt, [datetime]$FinishedAt) {
+  $rank = 1
+  foreach ($candidate in $Candidates) { $candidate.Rank = $rank; $rank++ }
+  $totalBytes = [int64](($Candidates | Measure-Object Bytes -Sum).Sum)
+  $Candidates | Export-Csv -NoTypeInformation -Encoding UTF8 -Path $Context.CsvPath
+  $Candidates | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -Path $Context.JsonPath
+  $deleteOneLiner = New-DeleteOneLiner $Context.CsvPath
+  Set-Content -Encoding ASCII -Path $Context.DeleteOneLinerPath -Value $deleteOneLiner
+
+  $lines = New-Object System.Collections.Generic.List[string]
+  $lines.Add('C: Drive Delete-Candidate Audit') | Out-Null
+  $lines.Add(('Run: {0}' -f $Context.RunId)) | Out-Null
+  $lines.Add(('Root scanned: {0}' -f $Root)) | Out-Null
+  $lines.Add(('Started: {0}' -f $StartedAt.ToString('yyyy-MM-dd HH:mm:ss'))) | Out-Null
+  $lines.Add(('Finished: {0}' -f $FinishedAt.ToString('yyyy-MM-dd HH:mm:ss'))) | Out-Null
+  $lines.Add(('Duration: {0:N2}s' -f (($FinishedAt - $StartedAt).TotalSeconds))) | Out-Null
+  $lines.Add(('Candidates shown: {0}' -f $Candidates.Count)) | Out-Null
+  $lines.Add(('Top candidates total: {0} ({1:N0} bytes)' -f (Format-BytesHuman $totalBytes), $totalBytes)) | Out-Null
+  $lines.Add('Source: Everything index via ES.exe; includes hidden/system indexed files; read-only audit.') | Out-Null
+  $lines.Add('Excluded: Python/Docker terms, ProgramData Package Cache, Program Files, personal folders, browser auth/profile DBs, Hermes/Phone Link/app state.') | Out-Null
+  $lines.Add('Deletion performed: NO - normal audit mode only prints the delete one-liner.') | Out-Null
+  $lines.Add('') | Out-Null
+  foreach ($candidate in $Candidates) {
+    $lines.Add(('{0,3}. {1,10} | {2} | {3}' -f $candidate.Rank, $candidate.Size, $candidate.Reason, $candidate.Path)) | Out-Null
+    $lines.Add(('     Modified: {0} | {1}' -f $candidate.LastWriteTime, $candidate.SafetyNote)) | Out-Null
+  }
+  $lines.Add('') | Out-Null
+  $lines.Add('FORCE-DELETE ONE-LINER FOR THE EXACT FILES LISTED ABOVE:') | Out-Null
+  $lines.Add($deleteOneLiner) | Out-Null
+  $lines | Set-Content -Encoding UTF8 -Path $Context.ReportPath
+  return [pscustomobject]@{ TotalBytes=$totalBytes; DeleteOneLiner=$deleteOneLiner }
+}
+
+function Show-ConsoleReport($Context, $Candidates, $ReportData, [datetime]$StartedAt, [datetime]$FinishedAt) {
+  $bar = '=' * 112
+  Write-PrettyLine $bar Cyan
+  Write-PrettyLine '  C: DRIVE DELETE-CANDIDATE AUDIT - READ ONLY' Cyan
+  Write-PrettyLine $bar Cyan
+  Write-PrettyLine (('  Duration: {0:N2}s   Ranked files: {1}   Potential: {2}' -f (($FinishedAt - $StartedAt).TotalSeconds), $Candidates.Count, (Format-BytesHuman $ReportData.TotalBytes))) Green
+  Write-PrettyLine '  Source: Everything index via ES.exe. Hidden/system indexed files included. No deletion was performed.' Yellow
+  Write-PrettyLine $bar Cyan
+  foreach ($candidate in $Candidates) {
+    Write-PrettyLine (('{0,3}. {1,10}  {2}' -f $candidate.Rank, $candidate.Size, $candidate.Path)) White
+    Write-PrettyLine (('     {0} | Modified {1} | {2}' -f $candidate.Reason, $candidate.LastWriteTime, $candidate.SafetyNote)) DarkGray
+  }
+  Write-PrettyLine $bar Cyan
+  Write-PrettyLine (('  Report: {0}' -f $Context.ReportPath)) Green
+  Write-PrettyLine (('  CSV:    {0}' -f $Context.CsvPath)) Green
+  Write-PrettyLine (('  JSON:   {0}' -f $Context.JsonPath)) Green
+  Write-PrettyLine (('  Delete one-liner file: {0}' -f $Context.DeleteOneLinerPath)) Green
+  Write-PrettyLine $bar Cyan
+  Write-PrettyLine 'FORCE-DELETE ONE-LINER FOR THE EXACT FILES LISTED ABOVE:' Yellow
+  Write-Host $ReportData.DeleteOneLiner
+}
+
+function Invoke-DeleteManifest([string]$ManifestPath) {
+  if (-not (Test-Path -LiteralPath $ManifestPath)) { throw "Manifest not found: $ManifestPath" }
+  $rows = Import-Csv -LiteralPath $ManifestPath
+  $ok = 0; $fail = 0
+  foreach ($r in $rows) {
+    $p = $r.Path
+    try {
+      if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction Stop; $ok++ }
+    } catch {
+      $fail++
+      Write-PrettyLine (('FAILED: {0} :: {1}' -f $p, $_.Exception.Message)) Red
+    }
+  }
+  Write-PrettyLine (('Force-delete finished. Deleted={0} Failed={1} Manifest={2}' -f $ok,$fail,$ManifestPath)) Green
+}
+
+if ($ForceDeleteListed) {
+  Invoke-DeleteManifest -ManifestPath $DeleteManifest
+  exit 0
+}
+
+$startedAt = Get-Date
+$context = New-RunContext
+$candidates = @(Get-CandidatesFromEverything -Take $Top)
+$finishedAt = Get-Date
+$reportData = Save-Reports -Context $context -Candidates $candidates -StartedAt $startedAt -FinishedAt $finishedAt
+Show-ConsoleReport -Context $context -Candidates $candidates -ReportData $reportData -StartedAt $startedAt -FinishedAt $finishedAt
+if ($OpenReportFolder) { Start-Process explorer.exe -ArgumentList @($context.Directory) | Out-Null }
+if ($candidates.Count -eq 0) { exit 2 }
+exit 0

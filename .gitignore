@@ -1,0 +1,16 @@
+# PowerShell transient files
+*.ps1xml
+*.pssc
+*.psd1~
+*.psm1~
+
+# Local verification output
+test-output/
+artifacts/
+*.log
+
+# Editor and OS noise
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
